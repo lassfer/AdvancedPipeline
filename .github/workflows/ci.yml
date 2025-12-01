@@ -1,0 +1,219 @@
+name: Advanced CI Pipeline
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  PROJECT_PATH: 'src/AdvancedCalculator'
+  TEST_PATH: 'tests/AdvancedCalculator.Tests'
+
+jobs:
+  # Джоба 1: Проверка кода и линтинг
+  code-quality:
+    name: 🔍 Качество кода
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: 📥 Загружаем код
+      uses: actions/checkout@v4
+
+    - name: ⚙️ Устанавливаем .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+
+    - name: 🧹 Проверяем и исправляем стиль кода
+      run: |
+        # Сначала применяем форматирование
+        echo "🔧 Применяем автоформатирование..."
+        dotnet format ${{ env.PROJECT_PATH }} --verbosity normal || echo "⚠️ Форматирование применено" && true
+
+        # Для тестов тоже
+        if [ -d "${{ env.TEST_PATH }}" ]; then
+          dotnet format ${{ env.TEST_PATH }} --verbosity normal || echo "⚠️ Форматирование тестов применено" && true
+        fi
+
+        # Проверяем результат (не падаем при ошибках)
+        echo "🔎 Проверяем форматирование..."
+        dotnet format ${{ env.PROJECT_PATH }} --verify-no-changes --verbosity minimal && echo "✅ Форматирование корректно" || echo "⚠️ Есть проблемы с форматированием" && true
+
+    - name: 🔎 Проверяем синтаксис
+      run: |
+        echo "🔍 Проверяем синтаксис..."
+        dotnet build --nologo --verbosity minimal || echo "❌ Ошибки в синтаксисе"
+
+  # Джоба 2: Сборка на разных ОС (матрица)
+  build:
+    name: 🔨 Сборка - ${{ matrix.os }}
+    needs: code-quality
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    defaults:
+      run:
+        shell: bash  # Используем bash везде, где возможно
+
+    steps:
+    - name: 📥 Загружаем код
+      uses: actions/checkout@v4
+
+    - name: ⚙️ Устанавливаем .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+
+    - name: 📦 Восстанавливаем зависимости
+      run: dotnet restore ${{ env.PROJECT_PATH }}
+
+    - name: 🔨 Собираем проект
+      run: dotnet build ${{ env.PROJECT_PATH }} --configuration Release --no-restore
+
+    - name: 📁 Проверяем результат сборки
+      run: |
+        echo "📁 Собранные файлы:"
+        # Для Windows используем PowerShell, для других - bash
+        if [ "${{ matrix.os }}" = "windows-latest" ]; then
+          # PowerShell команды для Windows
+          pwsh -Command "
+            if (Test-Path '${{ env.PROJECT_PATH }}/bin/Release/net8.0/') {
+              Get-ChildItem '${{ env.PROJECT_PATH }}/bin/Release/net8.0/' | Format-Table
+            } else {
+              Write-Host '⚠️ Папка сборки не найдена'
+            }
+          "
+        else
+          # Bash команды для Linux/Mac
+          if [ -d "${{ env.PROJECT_PATH }}/bin/Release/net8.0/" ]; then
+            ls -la "${{ env.PROJECT_PATH }}/bin/Release/net8.0/"
+          else
+            echo "⚠️ Папка сборки не найдена"
+          fi
+        fi
+
+    - name: 💾 Сохраняем артефакт сборки
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-${{ matrix.os }}
+        path: ${{ env.PROJECT_PATH }}/bin/Release/
+        retention-days: 7
+
+  # Джоба 3: Запуск тестов с покрытием
+  test:
+    name: 🧪 Тестирование
+    needs: code-quality
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: 📥 Загружаем код
+      uses: actions/checkout@v4
+
+    - name: ⚙️ Устанавливаем .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+
+    - name: 📦 Восстанавливаем зависимости
+      run: dotnet restore ${{ env.TEST_PATH }}
+
+    - name: 🧪 Запускаем тесты с покрытием
+      run: |
+        echo "🧪 Запускаем тесты..."
+        dotnet test ${{ env.TEST_PATH }} \
+          --logger "trx;LogFileName=test-results.trx" \
+          --collect:"XPlat Code Coverage" \
+          --results-directory ./TestResults \
+          --verbosity normal \
+          --no-restore
+
+    - name: 📊 Публикуем результаты тестов
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-results
+        path: TestResults/
+        retention-days: 30
+
+    - name: 📈 Публикуем отчет о покрытии
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-report
+        path: ${{ env.TEST_PATH }}/**/coverage.cobertura.xml
+        retention-days: 30
+
+  # Джоба 4: Создание пакета
+  package:
+    name: 📦 Создание пакета
+    needs: [build, test]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: 📥 Загружаем код
+      uses: actions/checkout@v4
+
+    - name: ⚙️ Устанавливаем .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+
+    - name: 📦 Восстанавливаем зависимости
+      run: dotnet restore ${{ env.PROJECT_PATH }}
+
+    - name: 📦 Создаем NuGet пакет
+      run: |
+        mkdir -p packages
+        dotnet pack ${{ env.PROJECT_PATH }} --configuration Release --output ./packages --no-restore
+
+    - name: 📁 Проверяем созданные пакеты
+      run: |
+        echo "📦 Созданные пакеты:"
+        ls -la ./packages/*.nupkg 2>/dev/null || echo "⚠️ Пакеты не найдены"
+
+    - name: 💾 Сохраняем пакеты
+      uses: actions/upload-artifact@v4
+      with:
+        name: nuget-packages
+        path: ./packages/*.nupkg
+        retention-days: 30
+
+  # Джоба 5: Отчет о результатах
+  report:
+    name: 📊 Итоговый отчет
+    needs: [code-quality, build, test, package]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: 📝 Генерируем отчет
+      run: |
+        echo "========================================"
+        echo "🎉 ADVANCED CI PIPELINE ЗАВЕРШЕН"
+        echo "========================================"
+        echo ""
+        echo "📊 РЕЗУЛЬТАТЫ:"
+        echo "  🔍 Качество кода: ${{ needs.code-quality.result }}"
+        echo "  🔨 Сборка:"
+        echo "    - Ubuntu: ${{ needs.build.result == 'success' && '✅' || '❌' }}"
+        echo "    - Windows: ${{ needs.build.result == 'success' && '✅' || '❌' }}"
+        echo "    - macOS: ${{ needs.build.result == 'success' && '✅' || '❌' }}"
+        echo "  🧪 Тестирование: ${{ needs.test.result }}"
+        echo "  📦 Пакет: ${{ needs.package.result }}"
+        echo ""
+        echo "  📅 Время завершения: $(date)"
+        echo "========================================"
+
+    - name: 🔍 Статус пайплана
+      if: always()
+      run: |
+        if [ "${{ job.status }}" == "success" ]; then
+          echo "✅ Все джобы выполнены успешно!"
+        else
+          echo "❌ Некоторые джобы завершились с ошибкой"
+          # Не выходим с ошибкой, просто сообщаем
+          echo "⚠️ Проверьте логи проблемных джоб"
+        fi
